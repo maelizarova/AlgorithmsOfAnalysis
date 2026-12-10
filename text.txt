@@ -76,32 +76,31 @@ auc_by_month = pd.DataFrame(auc_rows)
 
 # 3. Расчёт единых границ бинов
 
-# Децили рассчитываются только для скоров >= 0.251
-# на объединённой выборке всех месяцев
+# Децили рассчитываем только для скоров < 0.251
 
-scores_above_cutoff = df.loc[
-    df['sc_score'] >= cutoff,
+scores_below_cutoff = df.loc[
+    df['sc_score'] < cutoff,
     'sc_score'
 ]
 
-if scores_above_cutoff.empty:
-    raise ValueError('Нет скоров >= 0.251')
+if scores_below_cutoff.empty:
+    raise ValueError('Нет скоров < 0.251')
 
-quantiles = scores_above_cutoff.quantile(
+quantiles = scores_below_cutoff.quantile(
     np.arange(1, 10) / 10
 ).values
 
 bins = np.unique(
     np.concatenate([
-        [-np.inf, cutoff],
+        [-np.inf],
         quantiles,
-        [np.inf]
+        [cutoff, np.inf]
     ])
 )
 
-# Только номера бинов
+# Нумерация бинов начиная с 1
 
-labels = list(range(len(bins) - 1))
+labels = list(range(1, len(bins)))
 
 df['score_bin'] = pd.cut(
     df['sc_score'],
@@ -145,6 +144,7 @@ result = (
     .sort_values(['month', 'score_bin'])
     .reset_index(drop=True)
 )
+
 
 # Замена NaN на 0 в количествах
 
