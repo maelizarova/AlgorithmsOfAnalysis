@@ -1,243 +1,650 @@
-import pandas as pd
-import numpy as np
+-- случайная дата в течение месяца
 
-from sklearn.metrics import roc_auc_score
+declare i number :=0 ;
 
-cutoff = 0.251
+begin
+  
+  while add_months(date'2024-01-01',i) < date'2026-03-01'
+  loop
+    
+     insert into ivi_proc_big_declip_1
+     select c.client_did,
+            c.contract_uid,
+            c.contract_src_id,
+            add_months(date'2024-01-01',i) + trunc( dbms_random.value( 0, cast(to_char(last_day(add_months(date'2024-01-01',i)),'dd') as int) ) ) AS report_date
+     from cmdm2.contract c
+     where 1=1
+           and c.product_category_name = 'Кредитная карта'
+           and c.open_date < add_months(date'2024-01-01',i)
+           and ( c.fact_close_date is null OR c.fact_close_date > add_months(date'2024-01-01',i) )
+     ;
+     commit;
+     i := i + 1;
+  
+  end loop;
 
-targets = [
-    'nflag_dosr90_auto',
-    'nflag_dosr30_auto'
-]
+end;
 
-df = df.copy()
-df.columns = df.columns.str.lower()
+--
+select *
+from ivi_proc_big_declip_1
+where client_did = 1231328357
+;
+
+select count(*), count(distinct contract_uid), count(distinct contract_src_id)
+from ivi_proc_big_declip_1
+;
+
+select report_date, count(*)
+from ivi_proc_big_declip_1
+group by report_date
+order by 1 desc
+;
+
+select trunc(report_date,'mm'), count(*)
+from ivi_proc_big_declip_1
+group by trunc(report_date,'mm')
+order by 1 desc
+;
 
 
-# 1. Подготовка данных
+-- все договоры, открытые ранее report_date, активные на эту дату, с утилизацией
+create table ivi_proc_big_declip_2 as
+select /*+ driving_site(c) */
+       c.client_did,
+       c.contract_uid,
+       c.contract_src_id,
+       b.report_date,
+       c.open_dt
+from dm_mrk.dm_mrk_contract@cdw.stby c
+join ivi_proc_big_declip_1 b on b.contract_src_id = c.contract_src_id
+                            and b.report_date between c.effective_from_dt and c.effective_to_dt
+where 1=1
+      and c.is_delete_flg = 0
+      and c.product_category_nm = 'Кредитная карта'
+      and c.open_dt < b.report_date
+      and c.status_nm = 'Работает'
+      and c.plan_close_dt is null
+      and c.fact_close_dt is null
+      and nvl(c.contract_amt,0) > 0
+      and nvl(c.current_principal_sum,0) > 0
+;
 
-df['crif_open_dt'] = pd.to_datetime(
-    df['crif_open_dt'],
-    dayfirst=True
+select *
+from ivi_proc_big_declip_2
+where client_did = 1231328357
+;
+
+select count(*), count(distinct contract_uid), count(distinct contract_src_id)
+from ivi_proc_big_declip_2
+;
+
+select report_date, count(*)
+from ivi_proc_big_declip_2
+group by report_date
+order by 1
+;
+
+---------- вычисляем таргеты
+create table ivi_proc_big_declip_3 as
+select /*+ driving_site(d) */
+       b.client_did,
+       b.contract_src_id,
+       b.report_date,
+       avg( nvl(d.prncpl_rub_amt,0) + nvl(d.ovd_prncpl_rub_amt,0) ) avg_due,
+       count(d.oper_dt) cnt_days_for_avg
+from ivi_proc_big_declip_2 b
+join dm_rrb.dm_rrb_debt@cdw.stby d on d.agr_cred_src_id = b.contract_src_id              
+                                  and d.oper_dt >= add_months(b.report_date,5)
+                                  and d.oper_dt <  add_months(b.report_date,6)
+group by b.client_did,
+         b.contract_src_id,
+         b.report_date
+;
+select *
+from ivi_proc_big_declip_3
+where client_did = 1231328357
+;
+
+---------------- подтягиваем дату последнего клипа
+create table ivi_proc_big_declip_4 as
+select r.*,
+       x.max_clip_dt
+from ivi_proc_big_declip_2 r
+left join 
+(
+select a.client_did,
+       b.report_date,
+       max(trunc(a.plane_date)) max_clip_dt
+from STAGE_UNC.CC_CLIP_LOAD a
+join ivi_proc_big_declip_2 b on b.client_did = a.client_did
+                            and b.report_date > trunc(a.plane_date)
+where 1=1
+      and STATUS in ('TREATMENT CREATED', 'CONTROL')
+      and nvl(status_text,'A') not like ('%LIGHT%')
+      and description not like ('%EXT%')
+group by a.client_did,
+         b.report_date
+) x on x.client_did = r.client_did
+   and x.report_date = r.report_date
+;
+
+select count(*)
+from ivi_proc_big_declip_2
+;
+
+select count(*)
+from ivi_proc_big_declip_4
+;
+
+select *
+from ivi_proc_big_declip_4
+where client_did = 1231328357
+;
+
+
+--------------------------------- убираем всех хэви-грейсеров за всё время
+delete from ivi_proc_big_declip_4
+where client_did in (select distinct client_did from unica_biz_adm.ul_gracer)
+;
+commit;
+
+select count(*)
+from ivi_proc_big_declip_4
+;
+
+
+------------------------- убираем ТГ деклипа активных авг25
+delete from ivi_proc_big_declip_4
+where contract_uid in (select distinct contract_uid from ivi_proc_declip_active_30_08_25 where control_group = 0)
+  and report_date >= date'2025-02-01'
+;
+commit;
+
+select count(*)
+from ivi_proc_big_declip_4
+;
+
+
+------------------------- убираем деклипы оставшиеся за последние 6 месяцев
+delete from ivi_proc_big_declip_4 v
+where to_char(v.contract_uid)|| to_char(v.report_date) in (
+
+select distinct to_char(b.contract_uid)|| to_char(b.report_date)
+from ivi_proc_big_declip_4 b
+join STAGE_UNC.CC_deCLIP_LOAD d on d.contract_uid = b.contract_uid
+                               and d.description <> 'Extrem' 
+                               and b.report_date >= add_months(d.update_date,-7)
 )
+;
+commit;
 
-df['sc_score'] = pd.to_numeric(
-    df['sc_score'].astype(str).str.replace(',', '.'),
-    errors='coerce'
+select count(*)
+from ivi_proc_big_declip_4
+;
+
+
+
+------------------------ убираем просрочку на момент деклипа
+create table ivi_tmp_defolt as
+select /*+ driving_site(c) */
+       c.client_did,
+       c.contract_uid,
+       c.contract_src_id,
+       b.report_date
+from dm_mrk.dm_mrk_contract@cdw.stby c
+join ivi_proc_big_declip_4 b on b.contract_src_id = c.contract_src_id
+                            and b.report_date between c.effective_from_dt and c.effective_to_dt
+where 1=1
+      and c.is_delete_flg = 0
+      and overdue_principal_dt is not null
+      and c.effective_from_dt - overdue_principal_dt > 5
+      and nvl(overdue_principal_amt,0) > 500
+;
+
+delete from ivi_proc_big_declip_4 v
+where to_char(v.contract_uid)|| to_char(v.report_date) in (
+
+select distinct to_char(b.contract_uid)|| to_char(b.report_date)
+from ivi_tmp_defolt b
 )
+;
+commit;
 
-for target in targets:
-    df[target] = pd.to_numeric(
-        df[target],
-        errors='coerce'
-    )
-
-df['month'] = (
-    df['crif_open_dt']
-    .dt.to_period('M')
-    .dt.to_timestamp()
-)
-
-df = df.dropna(subset=['sc_score', 'month'])
+select count(*)
+from ivi_proc_big_declip_4
+;
 
 
-# 2. ROC-AUC и Gini по месяцам
-
-def calc_auc(group, target):
-
-    group = group.dropna(subset=[target])
-
-    if group[target].nunique() < 2:
-        return np.nan
-
-    return roc_auc_score(
-        group[target],
-        group['sc_score']
-    )
+------------------------ добавляем таргет, обнуляем если закрылась карта ранее
+create table ivi_proc_big_declip as
+select b.*,
+       case when c.fact_close_date is not null and c.fact_close_date < add_months(b.report_date,6)+40 then 0 else nvl(t.avg_due,0) end as target
+from ivi_proc_big_declip_4 b
+join cmdm2.contract c on c.contract_src_id = b.contract_src_id
+left join ivi_proc_big_declip_3 t on t.contract_src_id = b.contract_src_id
+                                 and t.report_date = b.report_date
+;
 
 
-auc_rows = []
+select count(*)
+from ivi_proc_big_declip
+;
 
-for month, group in df.groupby('month'):
+select *
+from ivi_proc_big_declip
+where client_did = 1231328357
+;
 
-    row = {'month': month}
+select trunc(report_date,'mm'), count(*), count(distinct contract_uid)
+from ivi_proc_big_declip
+group by trunc(report_date,'mm')
+order by 1 desc
+;
 
-    for target in targets:
-
-        auc = calc_auc(group, target)
-
-        row[f'auc_{target}'] = auc
-        row[f'gini_{target}'] = 2 * auc - 1
-
-    auc_rows.append(row)
-
-auc_by_month = pd.DataFrame(auc_rows)
-
-
-# 3. Расчёт единых границ бинов
-
-# Децили рассчитываем только для скоров < 0.251
-
-scores_below_cutoff = df.loc[
-    df['sc_score'] < cutoff,
-    'sc_score'
-]
-
-if scores_below_cutoff.empty:
-    raise ValueError('Нет скоров < 0.251')
-
-quantiles = scores_below_cutoff.quantile(
-    np.arange(1, 10) / 10
-).values
-
-bins = np.unique(
-    np.concatenate([
-        [-np.inf],
-        quantiles,
-        [cutoff, np.inf]
-    ])
-)
-
-# Нумерация бинов начиная с 1
-
-labels = list(range(1, len(bins)))
-
-df['score_bin'] = pd.cut(
-    df['sc_score'],
-    bins=bins,
-    labels=labels,
-    right=False
-)
+select report_date, count(*)
+from ivi_proc_big_declip
+group by report_date
+order by 1
+;
 
 
-# 4. Агрегация для сводной таблицы
-
-result = (
-    df.groupby(
-        ['month', 'score_bin'],
-        observed=False
-    )
-    .agg(
-        client_cnt=(
-            'application_src_id', 'nunique'
-        ),
-
-        target_90_cnt=(
-            'nflag_dosr90_auto',
-            lambda x: x.eq(1).sum()
-        ),
-
-        target_30_cnt=(
-            'nflag_dosr30_auto',
-            lambda x: x.eq(1).sum()
-        ),
-
-        target_90_valid_cnt=(
-            'nflag_dosr90_auto', 'count'
-        ),
-
-        target_30_valid_cnt=(
-            'nflag_dosr30_auto', 'count'
-        )
-    )
-    .reset_index()
-    .sort_values(['month', 'score_bin'])
-    .reset_index(drop=True)
-)
+grant select on dpupp.ivi_proc_big_declip to public
+;
 
 
-# Замена NaN на 0 в количествах
-
-count_cols = [
-    'client_cnt',
-    'target_90_cnt',
-    'target_30_cnt',
-    'target_90_valid_cnt',
-    'target_30_valid_cnt'
-]
-
-result[count_cols] = (
-    result[count_cols]
-    .fillna(0)
-    .astype(int)
-)
-
-result['score_bin'] = result['score_bin'].astype(int)
-
-
-# 5. Отдельная таблица границ бинов
-
-bin_edges = pd.DataFrame({
-    'score_bin': labels,
-    'bin_from': bins[:-1],
-    'bin_to': bins[1:]
-})
+--=============== подтягиваем резервы и ставку для оптимайзера
+create table ivi_tmp_declip_res as
+select /*+ driving_site(r) */
+       s.contract_src_id,
+       sum(r.agr_rsrv_est_rsrv_sum_amt) reservs_total,
+       sum(case when ct.c_name_acc = '(45515) Счет резерва' then r.agr_rsrv_est_rsrv_sum_amt else 0 end) reservs_od,
+       sum(case when ct.c_name_acc = 'Сводный счет резервирования обязательств по кр. линии (47425)' then r.agr_rsrv_est_rsrv_sum_amt else 0 end) reservs_lim
+    -- select *
+from dm_rrb.dm_rrb_au_agr_reserv@cdw.stby r
+join sb_analytics.EMA_PTB_DECLIP_0226@cdw.stby s on s.contract_src_id = r.agr_rsrv_agr_cred_src_id
+                                                and s.report_date = r.agr_rsrv_oper_dt
+left join ods.ods_rtl_hoz_op_acc@cdw.stby a on a.c_account_dog_1_2 = r.agr_rsrv_acc_src_id and a.dml_type_cd <> 'D'
+left join ods.ods_rtl_tip_acc@cdw.stby ct on a.c_name_account = ct.id and ct.dml_type_cd <> 'D'
+where 1=1
+      and r.agr_rsrv_oper_dt >= date'2026-01-01'
+      and r.agr_rsrv_oper_dt <  date'2026-04-01'
+group by s.contract_src_id
+;
 
 
-# 6. Просмотр результатов
-
-display(result)
-display(auc_by_month.round(4))
-display(bin_edges)
 
 
-# 7. Выгрузка в Excel
 
-with pd.ExcelWriter(
-    'model_analysis.xlsx',
-    engine='openpyxl'
-) as writer:
 
-    result.to_excel(
-        writer,
-        sheet_name='data',
-        index=False
-    )
 
-    auc_by_month.round(4).to_excel(
-        writer,
-        sheet_name='roc_auc',
-        index=False
-    )
 
-    bin_edges.to_excel(
-        writer,
-        sheet_name='bin_edges',
-        index=False
-    )
 
-    # Форматирование Excel
 
-    for sheet_name, ws in writer.sheets.items():
 
-        ws.freeze_panes = 'B2'
-        ws.auto_filter.ref = ws.dimensions
 
-        for column in ws.columns:
 
-            max_length = max(
-                len(str(cell.value))
-                if cell.value is not None else 0
-                for cell in column
-            )
 
-            ws.column_dimensions[
-                column[0].column_letter
-            ].width = min(max_length + 3, 45)
 
-        if sheet_name in ['data', 'roc_auc']:
 
-            for cell in ws['A'][1:]:
-                cell.number_format = 'yyyy-mm'
 
-        if sheet_name == 'bin_edges':
 
-            for row in ws.iter_rows(
-                min_row=2,
-                min_col=2,
-                max_col=3
-            ):
-                for cell in row:
-                    cell.number_format = '0.00000000'
 
-print('Файл model_analysis.xlsx сохранён')
+
+
+
+-- все договоры, открытые ранее report_date, активные на эту дату, с утилизацией, без просрочки
+insert into ivi_proc_big_declip_0
+select /*+ driving_site(c) */
+       c.client_did,
+       c.contract_uid,
+       c.contract_src_id,
+       date'2026-10-10' as report_date,
+       c.open_dt,
+       nvl(c.contract_amt,0) lim_all,
+       nvl(c.current_principal_sum,0) od,
+       nvl(overdue_principal_amt,0) ovd,
+       nvl(c.contract_amt,0) - nvl(c.current_principal_sum,0) lim
+from dm_mrk.dm_mrk_contract@cdw.stby c
+where 1=1
+      and c.is_delete_flg = 0
+      and c.product_category_nm = 'Кредитная карта'
+      and date'2026-10-10' between c.effective_from_dt and c.effective_to_dt
+      and c.open_dt < date'2026-10-10'
+      and c.status_nm = 'Работает'
+      and c.plan_close_dt is null
+      and c.fact_close_dt is null
+      and nvl(c.contract_amt,0) > 0
+      and nvl(c.current_principal_sum,0) > 0
+      and nvl(overdue_principal_amt,0) = 0
+;
+commit
+;
+
+select *
+from ivi_proc_big_declip_0
+where client_did = 1231328357
+order by 2, 4
+;
+
+select count(*), count(distinct contract_uid), count(distinct contract_src_id)
+from ivi_proc_big_declip_0
+;
+
+select report_date, count(*)
+from ivi_proc_big_declip_0
+group by report_date
+order by 1
+;
+
+---------------- подтягиваем дату последнего клипа
+create table ivi_proc_big_declip_1 as
+select r.*,
+       x.max_clip_dt
+from ivi_proc_big_declip_0 r
+left join 
+(
+select a.client_did,
+       b.report_date,
+       max(trunc(a.create_date)) max_clip_dt
+from STAGE_UNC.CC_CLIP_LOAD a
+join ivi_proc_big_declip_0 b on b.client_did = a.client_did
+                            and b.report_date > trunc(a.create_date)
+where 1=1
+      and STATUS in ('TREATMENT CREATED', 'CONTROL')
+      and nvl(status_text,'A') not like ('%LIGHT%')
+      and description not like ('%EXT%')
+group by a.client_did,
+         b.report_date
+) x on x.client_did = r.client_did
+   and x.report_date = r.report_date
+;
+
+select count(*)
+from ivi_proc_big_declip_0
+;
+
+select count(*)
+from ivi_proc_big_declip_1
+;
+
+select *
+from ivi_proc_big_declip_1
+where client_did = 1231328357
+;
+
+--------------- вычисляем таргеты
+create table ivi_proc_big_declip_2_0 as
+select /*+ driving_site(d) */
+       b.client_did,
+       b.contract_src_id,
+       b.report_date,
+       avg( nvl(d.prncpl_rub_amt,0) + nvl(d.ovd_prncpl_rub_amt,0) ) avg_due,
+       count(d.oper_dt) cnt_days_for_avg
+from ivi_proc_big_declip_1 b
+join dm_rrb.dm_rrb_debt@cdw.stby d on d.agr_cred_src_id = b.contract_src_id              
+                                  and d.oper_dt >= add_months(b.report_date,5)
+                                  and d.oper_dt <  add_months(b.report_date,6)
+group by b.client_did,
+         b.contract_src_id,
+         b.report_date
+;
+
+select *
+from ivi_proc_big_declip_2_0
+where client_did = 1231328357
+;
+
+-- добавляем таргет, обнуляем если закрылась карта ранее
+create table ivi_proc_big_declip_2 as
+select b.*,
+       case when c.fact_close_date is not null and c.fact_close_date < add_months(b.report_date,6)+40 then 0 else nvl(t.avg_due,0) end as target
+from ivi_proc_big_declip_1 b
+join cmdm2.contract c on c.contract_src_id = b.contract_src_id
+left join ivi_proc_big_declip_2_0 t on t.contract_src_id = b.contract_src_id
+                                   and t.report_date = b.report_date
+;
+
+select count(*)
+from ivi_proc_big_declip_2
+;
+
+select *
+from ivi_proc_big_declip_2
+where client_did = 1231328357
+;
+
+---------------------------------- исторические утилизации за 6 мес до деклипа
+create table ivi_proc_big_declip_3_0 as
+select /*+ driving_site(d) */
+       b.client_did,
+       b.contract_src_id,
+       b.report_date,
+       max( nvl(d.prncpl_rub_amt,0) + nvl(d.ovd_prncpl_rub_amt,0) ) max_due,
+       avg( nvl(d.prncpl_rub_amt,0) + nvl(d.ovd_prncpl_rub_amt,0) ) avg_due,
+       avg( nvl(d.Lim_Unused_Rub_Amt,0) + nvl(d.prncpl_rub_amt,0) + nvl(d.ovd_prncpl_rub_amt,0) ) as avg_lim,
+       count(d.oper_dt) cnt_days_for_avg
+from ivi_proc_big_declip_2 b
+join dm_rrb.dm_rrb_debt@cdw.stby d on d.agr_cred_src_id = b.contract_src_id              
+                                       and d.oper_dt >= add_months(b.report_date,-6)
+                                       and d.oper_dt <  b.report_date
+group by b.client_did,
+         b.contract_src_id,
+         b.report_date
+;
+
+select *
+from ivi_proc_big_declip_3_0
+where client_did = 1231328357
+;
+
+create table ivi_proc_big_declip_3 as
+select r0.*,
+       case when nvl(r2.avg_lim,0) > 0 then nvl(r2.avg_due,0)/r2.avg_lim else 0 end util_avg_6m,
+       case when nvl(r2.avg_lim,0) > 0 then nvl(r2.max_due,0)/r2.avg_lim else 0 end util_max_6m
+from ivi_proc_big_declip_2 r0
+left join ivi_proc_big_declip_3_0 r2 on r2.contract_src_id = r0.contract_src_id
+                                    and r2.report_date = r0.report_date
+;
+
+select report_date, 
+       count(*), count(distinct client_did)
+from ivi_proc_big_declip_3
+group by report_date
+;
+
+select *
+from ivi_proc_big_declip_3
+where client_did = 1231328357
+;
+
+------------------------------- подтягиваем резервы
+create table ivi_proc_big_declip_4_0 as
+select /*+ driving_site(r) */
+       s.contract_src_id,
+       s.report_date,
+       sum(r.agr_rsrv_est_rsrv_sum_amt) reservs_total,
+       sum(case when ct.c_name_acc = '(45515) Счет резерва' then r.agr_rsrv_est_rsrv_sum_amt else 0 end) reservs_od,
+       sum(case when ct.c_name_acc = 'Сводный счет резервирования обязательств по кр. линии (47425)' then r.agr_rsrv_est_rsrv_sum_amt else 0 end) reservs_lim
+    -- select *
+from dm_rrb.dm_rrb_au_agr_reserv@cdw.stby r
+join ivi_proc_big_declip_3 s on s.contract_src_id = r.agr_rsrv_agr_cred_src_id
+                            and s.report_date = r.agr_rsrv_oper_dt
+left join ods.ods_rtl_hoz_op_acc@cdw.stby a on a.c_account_dog_1_2 = r.agr_rsrv_acc_src_id and a.dml_type_cd <> 'D'
+left join ods.ods_rtl_tip_acc@cdw.stby ct on a.c_name_account = ct.id and ct.dml_type_cd <> 'D'
+where 1=1
+      and r.agr_rsrv_oper_dt >= date'2026-01-01'
+group by s.contract_src_id,
+         s.report_date
+;
+
+create table ivi_proc_big_declip_4 as
+select b.*,
+       r.reservs_od as res_od,
+       reservs_lim as res_l
+from ivi_proc_big_declip_3 b
+left join ivi_proc_big_declip_4_0 r on r.contract_src_id = b.contract_src_id
+                                   and r.report_date = b.report_date
+;
+
+select *
+from ivi_proc_big_declip_4
+where client_did = 1231328357
+;
+
+select report_date, 
+       count(*), count(distinct client_did), sum(res_od), sum(res_l)
+from ivi_proc_big_declip_4
+group by report_date
+;
+
+--------------------------------- убираем деклип активных мая небольшой
+create table ivi_proc_big_declip_5 as
+select *
+from ivi_proc_big_declip_4
+;
+
+delete from ivi_proc_big_declip_5
+where 1=1
+    --  and report_date = date'2026-06-01'
+      and contract_uid in (select distinct contract_uid
+                           from STAGE_UNC.CC_deCLIP_LOAD l
+                           where 1=1
+                                 and trunc(l.UPDATE_DATE) >= date'2026-01-01'
+                                 and trunc(l.UPDATE_DATE) <  date'2026-07-01'
+                                 and status in ('TREATMENT CREATED')
+                                 and description in ('Активные клиенты')
+                           ) 
+;
+commit;
+
+------------------------------ убираем деклипы грейсеров из прошлого + из месяца report_date, поскольку в этот месяц уже знали список
+delete from ivi_proc_big_declip_5
+where 1=1
+      and report_date = date'2026-12-01'
+      and contract_uid in (select distinct contract_uid
+                           from STAGE_UNC.CC_deCLIP_LOAD l
+                           where 1=1
+                                 and trunc(l.UPDATE_DATE) >= date'2023-01-01'
+                                 and trunc(l.UPDATE_DATE) <  add_months(date'2026-12-01',1)
+                                 and status in ('TREATMENT CREATED', 'SENT_TO_LOAD')
+                                 and description in ('Грейсеры')
+                           ) 
+;
+commit;
+
+------------------------------ только из текущего срезана всякий случай убираем грейсеров из списка ниже
+delete from ivi_proc_big_declip_5
+where 1=1
+      and report_date = date'2026-12-01'
+      and client_did in (select distinct client_did from unica_biz_adm.ul_gracer)
+;
+commit;
+
+
+
+select report_date, count(*)
+from ivi_proc_big_declip_5
+group by report_date
+;
+
+select *
+from ivi_proc_big_declip_5
+where client_did = 1231328357
+;
+
+------------------------ флаг деклипа активных авг25 для сравнения качества с ним VS без него
+create table ivi_proc_big_declip_6 as
+select b.*, 
+       case when x.contract_uid is not null then 'declip_2025' else 'other' end declip_2025
+from ivi_proc_big_declip_5 b
+left join (select distinct contract_uid from ivi_proc_declip_active_30_08_25 where control_group = 0) x on x.contract_uid = b.contract_uid
+;
+
+select declip_2025, count(*)
+from ivi_proc_big_declip_6
+group by declip_2025
+;
+
+select report_date, count(*), count(distinct contract_uid), count(distinct client_did), sum(case when declip_2025 = 'declip_2025' then 1 else 0 end)
+from ivi_proc_big_declip_6 b
+group by report_date
+;
+
+select *
+from ivi_proc_big_declip_6
+where client_did = 1231328357
+;
+
+
+------------------------ скоры
+drop table ivi_proc_big_declip_final;
+create table ivi_proc_big_declip_final as
+select b.report_date,
+       b.report_date - b.open_dt as d_op,
+       b.report_date - b.max_clip_dt as d_cl,
+       b.declip_2025,
+       round(to_number(replace(b.target,'.',',')),2) as target,
+       round(to_number(replace(s.current_limit,'.',',')),2) as l,
+       b.od,
+       b.lim,
+       b.res_od,
+       b.res_l,
+       b.util_avg_6m,
+       b.util_max_6m,
+       clf_ptb_declip_25_1026_v1_pred as s_25,
+       clf_ptb_declip_50_1026_v1_pred as s_50,
+       clf_ptb_declip_75_1026_v1_pred as s_75,
+       reg_ptb_declip_1026_v2_pred as r,
+       reg_ptb_declip_1026_v3_p95_pred as r_95,
+       reg_ptb_declip_1026_v3_p99_pred as r_99
+-- select *
+from ivi_proc_big_declip_6 b
+
+left join (
+
+select * from sb_analytics.EMA_PTB_DECLIP_TEST@cdw.stby
+ union all
+select * from sb_analytics.EMA_PTB_DECLIP_04_05_0626@cdw.stby
+ union all
+select * from sb_analytics.EMA_PTB_DECLIP_1226@cdw.stby
+
+          ) s on s.contract_src_id = b.contract_src_id
+             and s.report_date = b.report_date
+
+where 1=1 -- фильтры
+      and b.report_date - b.open_dt > 120
+      and (b.max_clip_dt is null or b.report_date - b.max_clip_dt > 30)
+      and s.current_limit >  200000
+      and s.current_limit <= 1530000
+;
+
+select *
+from ivi_proc_big_declip_final
+;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
