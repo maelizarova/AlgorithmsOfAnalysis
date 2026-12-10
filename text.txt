@@ -1,45 +1,47 @@
 import pandas as pd
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.ticker as mtick
 
 from sklearn.metrics import roc_auc_score
 
+cutoff = 0.251
 
-# ==================================================
-# 1. Настройки и подготовка данных
-# ==================================================
-
-CUTOFF = 0.251
-
-TARGETS = [
-    'NFLAG_DOSR90_AUTO',
-    'NFLAG_DOSR30_AUTO'
+targets = [
+    'nflag_dosr90_auto',
+    'nflag_dosr30_auto'
 ]
 
 df = df.copy()
+df.columns = df.columns.str.lower()
 
-df['CRIF_OPEN_DT'] = pd.to_datetime(
-    df['CRIF_OPEN_DT'],
+
+# 1. Подготовка данных
+
+df['crif_open_dt'] = pd.to_datetime(
+    df['crif_open_dt'],
     dayfirst=True
 )
 
-df['SC_SCORE'] = pd.to_numeric(
-    df['SC_SCORE'].astype(str).str.replace(',', '.'),
+df['sc_score'] = pd.to_numeric(
+    df['sc_score'].astype(str).str.replace(',', '.'),
     errors='coerce'
 )
 
-for target in TARGETS:
-    df[target] = pd.to_numeric(df[target], errors='coerce')
+for target in targets:
+    df[target] = pd.to_numeric(
+        df[target],
+        errors='coerce'
+    )
 
-df['MONTH'] = df['CRIF_OPEN_DT'].dt.to_period('M').astype(str)
+df['month'] = (
+    df['crif_open_dt']
+    .dt.to_period('M')
+    .dt.to_timestamp()
+)
 
-df = df.dropna(subset=['SC_SCORE', 'CRIF_OPEN_DT'])
+df = df.dropna(subset=['sc_score', 'month'])
 
 
-# ==================================================
 # 2. ROC-AUC и Gini по месяцам
-# ==================================================
 
 def calc_auc(group, target):
     group = group.dropna(subset=[target])
@@ -49,43 +51,37 @@ def calc_auc(group, target):
 
     return roc_auc_score(
         group[target],
-        group['SC_SCORE']
+        group['sc_score']
     )
 
 
-auc_by_month = pd.DataFrame(
-    index=sorted(df['MONTH'].unique())
-)
+auc_rows = []
 
-auc_by_month.index.name = 'MONTH'
+for month, group in df.groupby('month'):
 
-for target in TARGETS:
+    row = {'month': month}
 
-    auc_by_month[f'AUC_{target}'] = (
-        df.groupby('MONTH')[[target, 'SC_SCORE']]
-          .apply(lambda x: calc_auc(x, target))
-    )
+    for target in targets:
 
-    auc_by_month[f'GINI_{target}'] = (
-        2 * auc_by_month[f'AUC_{target}'] - 1
-    )
+        auc = calc_auc(group, target)
 
-print('ROC-AUC и Gini по месяцам')
-display(auc_by_month.round(4))
+        row[f'auc_{target}'] = auc
+        row[f'gini_{target}'] = 2 * auc - 1
+
+    auc_rows.append(row)
+
+auc_by_month = pd.DataFrame(auc_rows)
 
 
-# ==================================================
-# 3. Формирование единых границ бинов
-# ==================================================
+# 3. Расчёт единых границ бинов
 
-# Децили рассчитываем только для скоров >= 0.251
 scores_above_cutoff = df.loc[
-    df['SC_SCORE'] >= CUTOFF,
-    'SC_SCORE'
+    df['sc_score'] >= cutoff,
+    'sc_score'
 ]
 
 if scores_above_cutoff.empty:
-    raise ValueError('Нет наблюдений со скором >= cutoff')
+    raise ValueError('Нет скоров >= 0.251')
 
 quantiles = scores_above_cutoff.quantile(
     np.arange(1, 10) / 10
@@ -93,254 +89,112 @@ quantiles = scores_above_cutoff.quantile(
 
 bins = np.unique(
     np.concatenate([
-        [-np.inf, CUTOFF],
+        [-np.inf, cutoff],
         quantiles,
         [np.inf]
     ])
 )
 
-# Формируем читаемые названия бинов
 labels = []
 
 for i in range(len(bins) - 1):
 
     if i == 0:
-        label = f'< {CUTOFF}'
+        label = f'{i:02d}. < {cutoff}'
 
     elif i == len(bins) - 2:
-        label = f'>= {bins[i]:.6g}'
+        label = f'{i:02d}. >= {bins[i]:.6f}'
 
     else:
-        label = f'[{bins[i]:.6g}; {bins[i+1]:.6g})'
+        label = (
+            f'{i:02d}. '
+            f'[{bins[i]:.6f}; {bins[i+1]:.6f})'
+        )
 
     labels.append(label)
 
-df['SCORE_BIN'] = pd.cut(
-    df['SC_SCORE'],
+df['score_bin'] = pd.cut(
+    df['sc_score'],
     bins=bins,
     labels=labels,
-    right=False,
-    ordered=True
+    right=False
 )
 
+
+# 4. Агрегация для сводной таблицы
+
+result = (
+    df.groupby(
+        ['month', 'score_bin'],
+        observed=False
+    )
+    .agg(
+        client_cnt=(
+            'application_src_id', 'nunique'
+        ),
+
+        target_90_cnt=(
+            'nflag_dosr90_auto',
+            lambda x: x.eq(1).sum()
+        ),
+
+        target_30_cnt=(
+            'nflag_dosr30_auto',
+            lambda x: x.eq(1).sum()
+        ),
+
+        target_90_valid_cnt=(
+            'nflag_dosr90_auto', 'count'
+        ),
+
+        target_30_valid_cnt=(
+            'nflag_dosr30_auto', 'count'
+        )
+    )
+    .reset_index()
+    .sort_values(['month', 'score_bin'])
+    .reset_index(drop=True)
+)
+
+
+# 5. Таблица границ бинов
+
 bin_edges = pd.DataFrame({
-    'SCORE_BIN': labels,
-    'BIN_FROM': bins[:-1],
-    'BIN_TO': bins[1:]
+    'score_bin': labels,
+    'bin_from': bins[:-1],
+    'bin_to': bins[1:]
 })
 
-print('Границы бинов')
+
+# 6. Просмотр результатов
+
+display(result)
+display(auc_by_month.round(4))
 display(bin_edges)
 
 
-# ==================================================
-# 4. Target Rate по бинам и месяцам
-# ==================================================
-
-target_tables = {}
-
-for target in TARGETS:
-
-    target_tables[target] = pd.pivot_table(
-        df,
-        index='SCORE_BIN',
-        columns='MONTH',
-        values=target,
-        aggfunc='mean',
-        observed=False,
-        dropna=False
-    )
-
-    print(f'Target Rate: {target}')
-
-    display(
-        target_tables[target].style
-        .format('{:.2%}', na_rep='—')
-        .background_gradient(
-            cmap='RdYlGn',
-            axis=None
-        )
-    )
-
-target_90 = target_tables['NFLAG_DOSR90_AUTO']
-target_30 = target_tables['NFLAG_DOSR30_AUTO']
-
-
-# ==================================================
-# 5. Количество контрактов по бинам и месяцам
-# ==================================================
-
-count_by_bins = pd.pivot_table(
-    df,
-    index='SCORE_BIN',
-    columns='MONTH',
-    values='APPLICATION_SRC_ID',
-    aggfunc='nunique',
-    observed=False,
-    dropna=False,
-    fill_value=0
-).astype(int)
-
-print('Количество контрактов по бинам и месяцам')
-
-display(
-    count_by_bins.style
-    .format('{:,.0f}')
-    .background_gradient(
-        cmap='Blues',
-        axis=None
-    )
-)
-
-
-# ==================================================
-# 6. График ROC-AUC по месяцам
-# ==================================================
-
-ax = auc_by_month[
-    [f'AUC_{target}' for target in TARGETS]
-].plot(
-    figsize=(12, 5),
-    marker='o'
-)
-
-ax.axhline(
-    y=0.5,
-    color='gray',
-    linestyle='--',
-    alpha=0.5
-)
-
-ax.set_xlabel('Month')
-ax.set_ylabel('ROC-AUC')
-ax.set_title('ROC-AUC by month')
-
-plt.xticks(rotation=45)
-plt.grid(alpha=0.2)
-plt.legend()
-plt.tight_layout()
-plt.show()
-
-
-# ==================================================
-# 7. Графики Target Rate по бинам
-# ==================================================
-
-for target in TARGETS:
-
-    ax = target_tables[target].plot(
-        figsize=(14, 6),
-        marker='o'
-    )
-
-    ax.axvline(
-        x=0.5,
-        color='red',
-        linestyle='--',
-        label=f'Cutoff = {CUTOFF}'
-    )
-
-    ax.yaxis.set_major_formatter(
-        mtick.PercentFormatter(1)
-    )
-
-    ax.set_xlabel('Score bin')
-    ax.set_ylabel('Target Rate')
-    ax.set_title(f'Target Rate: {target}')
-
-    plt.xticks(rotation=45)
-    plt.grid(alpha=0.2)
-    plt.legend()
-    plt.tight_layout()
-    plt.show()
-
-
-# ==================================================
-# 8. График количества контрактов
-# ==================================================
-
-ax = count_by_bins.plot(
-    kind='bar',
-    figsize=(14, 6)
-)
-
-ax.axvline(
-    x=0.5,
-    color='red',
-    linestyle='--',
-    label=f'Cutoff = {CUTOFF}'
-)
-
-ax.set_xlabel('Score bin')
-ax.set_ylabel('Contract count')
-ax.set_title('Contract count by score bins')
-
-plt.xticks(rotation=45)
-plt.grid(axis='y', alpha=0.2)
-plt.legend()
-plt.tight_layout()
-plt.show()
-
-
-# ==================================================
-# 9. Выгрузка результатов в Excel
-# ==================================================
+# 7. Выгрузка в Excel
 
 with pd.ExcelWriter(
     'model_analysis.xlsx',
-    engine='openpyxl'
+    engine='openpyxl',
+    datetime_format='yyyy-mm'
 ) as writer:
+
+    result.to_excel(
+        writer,
+        sheet_name='data',
+        index=False
+    )
 
     auc_by_month.round(4).to_excel(
         writer,
-        sheet_name='ROC-AUC'
-    )
-
-    for target, sheet_name in [
-        ('NFLAG_DOSR90_AUTO', 'Target_90'),
-        ('NFLAG_DOSR30_AUTO', 'Target_30')
-    ]:
-
-        target_tables[target].to_excel(
-            writer,
-            sheet_name=sheet_name
-        )
-
-        ws = writer.sheets[sheet_name]
-
-        for row in ws.iter_rows(
-            min_row=2,
-            min_col=2
-        ):
-            for cell in row:
-                cell.number_format = '0.00%'
-
-    count_by_bins.to_excel(
-        writer,
-        sheet_name='Contract_Count'
+        sheet_name='roc_auc',
+        index=False
     )
 
     bin_edges.to_excel(
         writer,
-        sheet_name='Bin_Edges',
+        sheet_name='bin_edges',
         index=False
     )
-
-    # Настройка ширины столбцов
-    for ws in writer.sheets.values():
-
-        ws.freeze_panes = 'B2'
-
-        for column in ws.columns:
-
-            max_length = max(
-                len(str(cell.value))
-                if cell.value is not None else 0
-                for cell in column
-            )
-
-            ws.column_dimensions[
-                column[0].column_letter
-            ].width = min(max_length + 3, 45)
-
-print('Результаты сохранены в model_analysis.xlsx')
