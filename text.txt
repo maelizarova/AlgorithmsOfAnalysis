@@ -1,1 +1,251 @@
-,
+import pandas as pd
+import numpy as np
+
+from sklearn.metrics import roc_auc_score
+
+cutoff = 0.251
+
+targets = [
+    'nflag_dosr90_auto',
+    'nflag_dosr30_auto'
+]
+
+df = df.copy()
+df.columns = df.columns.str.lower()
+
+
+# 1. Подготовка данных
+
+df['crif_open_dt'] = pd.to_datetime(
+    df['crif_open_dt'],
+    dayfirst=True
+)
+
+df['sc_score'] = pd.to_numeric(
+    df['sc_score'].astype(str).str.replace(',', '.'),
+    errors='coerce'
+)
+
+for target in targets:
+    df[target] = pd.to_numeric(
+        df[target],
+        errors='coerce'
+    )
+
+df['month'] = (
+    df['crif_open_dt']
+    .dt.to_period('M')
+    .dt.to_timestamp()
+)
+
+df = df.dropna(subset=['sc_score', 'month'])
+
+
+# 2. Выборка ниже катоффа
+
+df_below_cutoff = df.loc[
+    df['sc_score'] < cutoff
+].copy()
+
+if df_below_cutoff.empty:
+    raise ValueError('Нет скоров < 0.251')
+
+
+# 3. ROC-AUC и Gini по месяцам
+# Только для скоров < 0.251
+
+def calc_auc(group, target):
+
+    group = group.dropna(subset=[target])
+
+    if group[target].nunique() < 2:
+        return np.nan
+
+    return roc_auc_score(
+        group[target],
+        group['sc_score']
+    )
+
+
+auc_rows = []
+
+for month in sorted(df['month'].unique()):
+
+    group = df_below_cutoff.loc[
+        df_below_cutoff['month'] == month
+    ]
+
+    row = {
+        'month': month,
+        'client_cnt': group['application_src_id'].nunique()
+    }
+
+    for target in targets:
+
+        auc = calc_auc(group, target)
+
+        row[f'auc_{target}'] = auc
+        row[f'gini_{target}'] = 2 * auc - 1
+
+    auc_rows.append(row)
+
+auc_by_month = pd.DataFrame(auc_rows)
+
+
+# 4. Расчёт единых границ бинов
+# Децили только для скоров < 0.251
+
+quantiles = df_below_cutoff['sc_score'].quantile(
+    np.arange(1, 10) / 10
+).values
+
+bins = np.unique(
+    np.concatenate([
+        [-np.inf],
+        quantiles,
+        [cutoff, np.inf]
+    ])
+)
+
+labels = list(range(1, len(bins)))
+
+df['score_bin'] = pd.cut(
+    df['sc_score'],
+    bins=bins,
+    labels=labels,
+    right=False
+)
+
+
+# 5. Агрегация для сводной таблицы
+# На всей выборке
+
+result = (
+    df.groupby(
+        ['month', 'score_bin'],
+        observed=False
+    )
+    .agg(
+        client_cnt=(
+            'application_src_id', 'nunique'
+        ),
+
+        target_90_cnt=(
+            'nflag_dosr90_auto',
+            lambda x: x.eq(1).sum()
+        ),
+
+        target_30_cnt=(
+            'nflag_dosr30_auto',
+            lambda x: x.eq(1).sum()
+        ),
+
+        target_90_valid_cnt=(
+            'nflag_dosr90_auto', 'count'
+        ),
+
+        target_30_valid_cnt=(
+            'nflag_dosr30_auto', 'count'
+        )
+    )
+    .reset_index()
+    .sort_values(['month', 'score_bin'])
+    .reset_index(drop=True)
+)
+
+
+# 6. Замена NaN на 0 в количествах
+
+count_cols = [
+    'client_cnt',
+    'target_90_cnt',
+    'target_30_cnt',
+    'target_90_valid_cnt',
+    'target_30_valid_cnt'
+]
+
+result[count_cols] = (
+    result[count_cols]
+    .fillna(0)
+    .astype(int)
+)
+
+result['score_bin'] = result['score_bin'].astype(int)
+
+
+# 7. Отдельная таблица границ бинов
+
+bin_edges = pd.DataFrame({
+    'score_bin': labels,
+    'bin_from': bins[:-1],
+    'bin_to': bins[1:]
+})
+
+
+# 8. Просмотр результатов
+
+display(result)
+display(auc_by_month.round(4))
+display(bin_edges)
+
+
+# 9. Выгрузка в Excel
+
+with pd.ExcelWriter(
+    'model_analysis.xlsx',
+    engine='openpyxl'
+) as writer:
+
+    result.to_excel(
+        writer,
+        sheet_name='data',
+        index=False
+    )
+
+    auc_by_month.round(4).to_excel(
+        writer,
+        sheet_name='roc_auc',
+        index=False
+    )
+
+    bin_edges.to_excel(
+        writer,
+        sheet_name='bin_edges',
+        index=False
+    )
+
+    # Форматирование Excel
+
+    for sheet_name, ws in writer.sheets.items():
+
+        ws.freeze_panes = 'B2'
+        ws.auto_filter.ref = ws.dimensions
+
+        for column in ws.columns:
+
+            max_length = max(
+                len(str(cell.value))
+                if cell.value is not None else 0
+                for cell in column
+            )
+
+            ws.column_dimensions[
+                column[0].column_letter
+            ].width = min(max_length + 3, 45)
+
+        if sheet_name in ['data', 'roc_auc']:
+
+            for cell in ws['A'][1:]:
+                cell.number_format = 'yyyy-mm'
+
+        if sheet_name == 'bin_edges':
+
+            for row in ws.iter_rows(
+                min_row=2,
+                min_col=2,
+                max_col=3
+            ):
+                for cell in row:
+                    cell.number_format = '0.00000000'
+
+print('Файл model_analysis.xlsx сохранён')
