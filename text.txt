@@ -105,12 +105,29 @@ bins_5 = [
 ]
 
 
-# 5. Присвоение детальных бинов
+# 5. Формирование названий бинов
+
+def make_labels(edges):
+
+    return [
+        f'{i+1:02d}. '
+        f'{"[" if i == 0 else "("}'
+        f'{edges[i]:g}; {edges[i+1]:g}]'
+        for i in range(len(edges) - 1)
+    ]
+
+
+labels_28 = make_labels(bins_28)
+labels_10 = make_labels(bins_10)
+labels_5 = make_labels(bins_5)
+
+
+# 6. Присвоение детальных бинов
 
 df_analysis['bin_28'] = pd.cut(
     df_analysis['sc_score'],
     bins=bins_28,
-    labels=range(1, 29),
+    labels=labels_28,
     right=True,
     include_lowest=True
 )
@@ -124,14 +141,14 @@ df_analysis = df_analysis.dropna(
 )
 
 df_analysis['bin_28'] = (
-    df_analysis['bin_28'].astype(int)
+    df_analysis['bin_28'].astype(str)
 )
 
 
-# 6. Формирование иерархии бинов
+# 7. Формирование иерархии
 
 bin_edges = pd.DataFrame({
-    'bin_28': range(1, 29),
+    'bin_28': labels_28,
     'bin_from': bins_28[:-1],
     'bin_to': bins_28[1:]
 })
@@ -140,17 +157,23 @@ bin_edges = pd.DataFrame({
 # Дециль 9: детальные бины 9–18
 # Дециль 10: детальные бины 19–28
 
-bin_edges['bin_10'] = (
+decile_numbers = (
     list(range(1, 9)) +
     [9] * 10 +
     [10] * 10
 )
 
+bin_edges['bin_10'] = [
+    labels_10[i - 1]
+    for i in decile_numbers
+]
+
 # Каждый квинтиль объединяет два дециля
 
-bin_edges['bin_5'] = (
-    (bin_edges['bin_10'] + 1) // 2
-)
+bin_edges['bin_5'] = [
+    labels_5[(i - 1) // 2]
+    for i in decile_numbers
+]
 
 bin_edges = bin_edges[[
     'bin_5',
@@ -168,7 +191,7 @@ df_analysis = df_analysis.merge(
 )
 
 
-# 7. Подготовка флагов
+# 8. Подготовка флагов
 
 df_analysis['appr_flag'] = (
     df_analysis['nflag_appr_appl'].eq(1)
@@ -189,7 +212,7 @@ df_analysis['target_30_flag'] = (
 ).astype(int)
 
 
-# 8. Агрегация по бинам
+# 9. Агрегация по бинам
 
 result = (
     df_analysis.groupby(
@@ -216,7 +239,7 @@ result = (
 )
 
 
-# 9. Добавляем пустые бины
+# 10. Добавляем пустые бины
 
 result = bin_edges[[
     'bin_5',
@@ -250,28 +273,28 @@ result = (
 )
 
 
-# 10. Отдельные таблицы границ
+# 11. Отдельные таблицы границ
 
 edges_5 = pd.DataFrame({
-    'bin_5': range(1, 6),
+    'bin_5': labels_5,
     'bin_from': bins_5[:-1],
     'bin_to': bins_5[1:]
 })
 
 edges_10 = pd.DataFrame({
-    'bin_10': range(1, 11),
+    'bin_10': labels_10,
     'bin_from': bins_10[:-1],
     'bin_to': bins_10[1:]
 })
 
 
-# 11. Просмотр результата
+# 12. Просмотр результата
 
 display(result)
 display(bin_edges)
 
 
-# 12. Выгрузка в Excel
+# 13. Выгрузка в Excel
 
 with pd.ExcelWriter(
     'model_analysis_hierarchy.xlsx',
@@ -317,6 +340,6 @@ with pd.ExcelWriter(
 
             sheet.column_dimensions[
                 column[0].column_letter
-            ].width = min(max_length + 3, 25)
+            ].width = min(max_length + 3, 35)
 
 print('Файл model_analysis_hierarchy.xlsx сохранён')
