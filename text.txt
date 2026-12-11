@@ -1,167 +1,145 @@
 import pandas as pd
 import numpy as np
 
-from sklearn.metrics import roc_auc_score
-
-cutoff = 0.251
-
-targets = [
-    'nflag_dosr90_auto',
-    'nflag_dosr30_auto'
-]
-
-df = df.copy()
-df.columns = df.columns.str.lower()
+df_analysis = df.copy()
+df_analysis.columns = df_analysis.columns.str.lower()
 
 
 # 1. Подготовка данных
 
-df['crif_open_dt'] = pd.to_datetime(
-    df['crif_open_dt'],
+df_analysis['crif_open_dt'] = pd.to_datetime(
+    df_analysis['crif_open_dt'],
     dayfirst=True
 )
 
-df['sc_score'] = pd.to_numeric(
-    df['sc_score'].astype(str).str.replace(',', '.'),
+df_analysis['sc_score'] = pd.to_numeric(
+    df_analysis['sc_score'].astype(str).str.replace(',', '.'),
     errors='coerce'
 )
 
-for target in targets:
-    df[target] = pd.to_numeric(
-        df[target],
+flag_cols = [
+    'nflag_appr_appl',
+    'nflag_sale_auto',
+    'nflag_dosr90_auto',
+    'nflag_dosr30_auto'
+]
+
+for col in flag_cols:
+    df_analysis[col] = pd.to_numeric(
+        df_analysis[col],
         errors='coerce'
     )
 
-df['month'] = (
-    df['crif_open_dt']
-    .dt.to_period('M')
-    .dt.to_timestamp()
+df_analysis = df_analysis.dropna(
+    subset=['sc_score', 'crif_open_dt']
 )
 
-df = df.dropna(subset=['sc_score', 'month'])
+# Исключаем декабрь
 
-
-# 2. Выборка ниже катоффа
-
-df_below_cutoff = df.loc[
-    df['sc_score'] < cutoff
+df_analysis = df_analysis.loc[
+    df_analysis['crif_open_dt'].dt.month != 12
 ].copy()
 
-if df_below_cutoff.empty:
-    raise ValueError('Нет скоров < 0.251')
 
+# 2. Фиксированные границы бинов
 
-# 3. ROC-AUC и Gini по месяцам
-# Только для скоров < 0.251
-
-def calc_auc(group, target):
-
-    group = group.dropna(subset=[target])
-
-    if group[target].nunique() < 2:
-        return np.nan
-
-    return roc_auc_score(
-        group[target],
-        group['sc_score']
-    )
-
-
-auc_rows = []
-
-for month in sorted(df['month'].unique()):
-
-    group = df_below_cutoff.loc[
-        df_below_cutoff['month'] == month
-    ]
-
-    row = {
-        'month': month,
-        'client_cnt': group['application_src_id'].nunique()
-    }
-
-    for target in targets:
-
-        auc = calc_auc(group, target)
-
-        row[f'auc_{target}'] = auc
-        row[f'gini_{target}'] = 2 * auc - 1
-
-    auc_rows.append(row)
-
-auc_by_month = pd.DataFrame(auc_rows)
-
-
-# 4. Расчёт единых границ бинов
-# Децили только для скоров < 0.251
-
-quantiles = df_below_cutoff['sc_score'].quantile(
-    np.arange(1, 10) / 10
-).values
-
-bins = np.unique(
-    np.concatenate([
-        [-np.inf],
-        quantiles,
-        [cutoff, np.inf]
-    ])
-)
+bins = [
+    0.00414,
+    0.0197,
+    0.0263,
+    0.0325,
+    0.0397,
+    0.0486,
+    0.0597,
+    0.0753,
+    0.0994,
+    0.102,
+    0.106,
+    0.109,
+    0.113,
+    0.118,
+    0.123,
+    0.128,
+    0.134,
+    0.139,
+    0.146,
+    0.154,
+    0.162,
+    0.173,
+    0.183,
+    0.198,
+    0.213,
+    0.230,
+    0.251,
+    0.287,
+    0.738
+]
 
 labels = list(range(1, len(bins)))
 
-df['score_bin'] = pd.cut(
-    df['sc_score'],
+df_analysis['score_bin'] = pd.cut(
+    df_analysis['sc_score'],
     bins=bins,
     labels=labels,
-    right=False
+    right=True,
+    include_lowest=True
 )
 
+# Проверка скоров за пределами исходных границ
 
-# 5. Агрегация для сводной таблицы
-# На всей выборке
+outside_cnt = df_analysis['score_bin'].isna().sum()
+
+print(f'Заявок вне границ бинов: {outside_cnt}')
+
+df_analysis = df_analysis.dropna(subset=['score_bin'])
+
+
+# 3. Подготовка флагов
+
+df_analysis['appr_flag'] = (
+    df_analysis['nflag_appr_appl'].eq(1)
+).astype(int)
+
+df_analysis['contract_flag'] = (
+    df_analysis['nflag_sale_auto'].eq(1)
+).astype(int)
+
+df_analysis['target_90_flag'] = (
+    df_analysis['nflag_sale_auto'].eq(1) &
+    df_analysis['nflag_dosr90_auto'].eq(1)
+).astype(int)
+
+df_analysis['target_30_flag'] = (
+    df_analysis['nflag_sale_auto'].eq(1) &
+    df_analysis['nflag_dosr30_auto'].eq(1)
+).astype(int)
+
+
+# 4. Агрегация по бинам
 
 result = (
-    df.groupby(
-        ['month', 'score_bin'],
+    df_analysis.groupby(
+        'score_bin',
         observed=False
     )
     .agg(
-        client_cnt=(
-            'application_src_id', 'nunique'
-        ),
-
-        target_90_cnt=(
-            'nflag_dosr90_auto',
-            lambda x: x.eq(1).sum()
-        ),
-
-        target_30_cnt=(
-            'nflag_dosr30_auto',
-            lambda x: x.eq(1).sum()
-        ),
-
-        target_90_valid_cnt=(
-            'nflag_dosr90_auto', 'count'
-        ),
-
-        target_30_valid_cnt=(
-            'nflag_dosr30_auto', 'count'
-        )
+        appl_cnt=('application_src_id', 'nunique'),
+        appr_cnt=('appr_flag', 'sum'),
+        contract_cnt=('contract_flag', 'sum'),
+        target_90_cnt=('target_90_flag', 'sum'),
+        target_30_cnt=('target_30_flag', 'sum')
     )
     .reset_index()
-    .sort_values(['month', 'score_bin'])
-    .reset_index(drop=True)
 )
 
-
-# 6. Замена NaN на 0 в количествах
+result['score_bin'] = result['score_bin'].astype(int)
 
 count_cols = [
-    'client_cnt',
+    'appl_cnt',
+    'appr_cnt',
+    'contract_cnt',
     'target_90_cnt',
-    'target_30_cnt',
-    'target_90_valid_cnt',
-    'target_30_valid_cnt'
+    'target_30_cnt'
 ]
 
 result[count_cols] = (
@@ -170,10 +148,39 @@ result[count_cols] = (
     .astype(int)
 )
 
-result['score_bin'] = result['score_bin'].astype(int)
+
+# 5. Расчёт долей
+
+def safe_divide(numerator, denominator):
+    return numerator / np.where(
+        denominator == 0,
+        np.nan,
+        denominator
+    )
 
 
-# 7. Отдельная таблица границ бинов
+result['appl_share'] = safe_divide(
+    result['appl_cnt'],
+    result['appl_cnt'].sum()
+)
+
+result['appr_share'] = safe_divide(
+    result['appr_cnt'],
+    result['appr_cnt'].sum()
+)
+
+result['target_90_rate'] = safe_divide(
+    result['target_90_cnt'],
+    result['contract_cnt']
+)
+
+result['target_30_rate'] = safe_divide(
+    result['target_30_cnt'],
+    result['contract_cnt']
+)
+
+
+# 6. Таблица границ бинов
 
 bin_edges = pd.DataFrame({
     'score_bin': labels,
@@ -181,18 +188,84 @@ bin_edges = pd.DataFrame({
     'bin_to': bins[1:]
 })
 
+result = result.merge(
+    bin_edges,
+    on='score_bin',
+    how='left'
+)
 
-# 8. Просмотр результатов
+
+# 7. Порядок столбцов
+
+result = result[[
+    'score_bin',
+    'bin_from',
+    'bin_to',
+    'appl_cnt',
+    'appl_share',
+    'appr_cnt',
+    'appr_share',
+    'contract_cnt',
+    'target_90_cnt',
+    'target_90_rate',
+    'target_30_cnt',
+    'target_30_rate'
+]]
+
+
+# 8. Общий итог
+
+total = {
+    'score_bin': 'total',
+    'bin_from': np.nan,
+    'bin_to': np.nan
+}
+
+for col in count_cols:
+    total[col] = result[col].sum()
+
+total['appl_share'] = safe_divide(
+    total['appl_cnt'],
+    total['appl_cnt']
+)
+
+total['appr_share'] = safe_divide(
+    total['appr_cnt'],
+    total['appr_cnt']
+)
+
+total['target_90_rate'] = safe_divide(
+    total['target_90_cnt'],
+    total['contract_cnt']
+)
+
+total['target_30_rate'] = safe_divide(
+    total['target_30_cnt'],
+    total['contract_cnt']
+)
+
+result = pd.concat(
+    [result, pd.DataFrame([total])],
+    ignore_index=True
+)
+
+
+# 9. Просмотр результата
 
 display(result)
-display(auc_by_month.round(4))
-display(bin_edges)
 
 
-# 9. Выгрузка в Excel
+# 10. Выгрузка в Excel
+
+percent_cols = [
+    'appl_share',
+    'appr_share',
+    'target_90_rate',
+    'target_30_rate'
+]
 
 with pd.ExcelWriter(
-    'model_analysis.xlsx',
+    'model_analysis_fixed_bins.xlsx',
     engine='openpyxl'
 ) as writer:
 
@@ -202,26 +275,31 @@ with pd.ExcelWriter(
         index=False
     )
 
-    auc_by_month.round(4).to_excel(
-        writer,
-        sheet_name='roc_auc',
-        index=False
-    )
-
     bin_edges.to_excel(
         writer,
         sheet_name='bin_edges',
         index=False
     )
 
-    # Форматирование Excel
+    ws = writer.sheets['data']
 
-    for sheet_name, ws in writer.sheets.items():
+    for col in percent_cols:
 
-        ws.freeze_panes = 'B2'
-        ws.auto_filter.ref = ws.dimensions
+        col_idx = result.columns.get_loc(col) + 1
 
-        for column in ws.columns:
+        for row in range(2, ws.max_row + 1):
+
+            ws.cell(
+                row=row,
+                column=col_idx
+            ).number_format = '0.00%'
+
+    for sheet in writer.sheets.values():
+
+        sheet.freeze_panes = 'D2'
+        sheet.auto_filter.ref = sheet.dimensions
+
+        for column in sheet.columns:
 
             max_length = max(
                 len(str(cell.value))
@@ -229,23 +307,8 @@ with pd.ExcelWriter(
                 for cell in column
             )
 
-            ws.column_dimensions[
+            sheet.column_dimensions[
                 column[0].column_letter
-            ].width = min(max_length + 3, 45)
+            ].width = min(max_length + 3, 25)
 
-        if sheet_name in ['data', 'roc_auc']:
-
-            for cell in ws['A'][1:]:
-                cell.number_format = 'yyyy-mm'
-
-        if sheet_name == 'bin_edges':
-
-            for row in ws.iter_rows(
-                min_row=2,
-                min_col=2,
-                max_col=3
-            ):
-                for cell in row:
-                    cell.number_format = '0.00000000'
-
-print('Файл model_analysis.xlsx сохранён')
+print('Файл model_analysis_fixed_bins.xlsx сохранён')
