@@ -41,9 +41,9 @@ df_analysis = df_analysis.loc[
 ].copy()
 
 
-# 2. Фиксированные границы бинов
+# 2. Исходные границы 28 бинов
 
-bins = [
+bins_28 = [
     0.00414,
     0.0197,
     0.0263,
@@ -75,26 +75,100 @@ bins = [
     0.738
 ]
 
-labels = list(range(1, len(bins)))
 
-df_analysis['score_bin'] = pd.cut(
+# 3. Границы 10 децилей
+
+bins_10 = [
+    0.00414,
+    0.0197,
+    0.0263,
+    0.0325,
+    0.0397,
+    0.0486,
+    0.0597,
+    0.0753,
+    0.0994,
+    0.146,
+    0.738
+]
+
+
+# 4. Границы 5 квинтилей
+
+bins_5 = [
+    0.00414,
+    0.0263,
+    0.0397,
+    0.0597,
+    0.0994,
+    0.738
+]
+
+
+# 5. Присвоение детальных бинов
+
+df_analysis['bin_28'] = pd.cut(
     df_analysis['sc_score'],
-    bins=bins,
-    labels=labels,
+    bins=bins_28,
+    labels=range(1, 29),
     right=True,
     include_lowest=True
 )
 
-# Проверка скоров за пределами исходных границ
-
-outside_cnt = df_analysis['score_bin'].isna().sum()
+outside_cnt = df_analysis['bin_28'].isna().sum()
 
 print(f'Заявок вне границ бинов: {outside_cnt}')
 
-df_analysis = df_analysis.dropna(subset=['score_bin'])
+df_analysis = df_analysis.dropna(
+    subset=['bin_28']
+)
+
+df_analysis['bin_28'] = (
+    df_analysis['bin_28'].astype(int)
+)
 
 
-# 3. Подготовка флагов
+# 6. Формирование иерархии бинов
+
+bin_edges = pd.DataFrame({
+    'bin_28': range(1, 29),
+    'bin_from': bins_28[:-1],
+    'bin_to': bins_28[1:]
+})
+
+# Первые 8 децилей не раскрыты
+# Дециль 9: детальные бины 9–18
+# Дециль 10: детальные бины 19–28
+
+bin_edges['bin_10'] = (
+    list(range(1, 9)) +
+    [9] * 10 +
+    [10] * 10
+)
+
+# Каждый квинтиль объединяет два дециля
+
+bin_edges['bin_5'] = (
+    (bin_edges['bin_10'] + 1) // 2
+)
+
+bin_edges = bin_edges[[
+    'bin_5',
+    'bin_10',
+    'bin_28',
+    'bin_from',
+    'bin_to'
+]]
+
+df_analysis = df_analysis.merge(
+    bin_edges[['bin_5', 'bin_10', 'bin_28']],
+    on='bin_28',
+    how='left',
+    validate='many_to_one'
+)
+
+
+# 7. Подготовка флагов
 
 df_analysis['appr_flag'] = (
     df_analysis['nflag_appr_appl'].eq(1)
@@ -115,24 +189,44 @@ df_analysis['target_30_flag'] = (
 ).astype(int)
 
 
-# 4. Агрегация по бинам
+# 8. Агрегация по бинам
 
 result = (
     df_analysis.groupby(
-        'score_bin',
-        observed=False
+        ['bin_5', 'bin_10', 'bin_28']
     )
     .agg(
-        appl_cnt=('application_src_id', 'nunique'),
-        appr_cnt=('appr_flag', 'sum'),
-        contract_cnt=('contract_flag', 'sum'),
-        target_90_cnt=('target_90_flag', 'sum'),
-        target_30_cnt=('target_30_flag', 'sum')
+        appl_cnt=(
+            'application_src_id', 'nunique'
+        ),
+        appr_cnt=(
+            'appr_flag', 'sum'
+        ),
+        contract_cnt=(
+            'contract_flag', 'sum'
+        ),
+        target_90_cnt=(
+            'target_90_flag', 'sum'
+        ),
+        target_30_cnt=(
+            'target_30_flag', 'sum'
+        )
     )
     .reset_index()
 )
 
-result['score_bin'] = result['score_bin'].astype(int)
+
+# 9. Добавляем пустые бины
+
+result = bin_edges[[
+    'bin_5',
+    'bin_10',
+    'bin_28'
+]].merge(
+    result,
+    on=['bin_5', 'bin_10', 'bin_28'],
+    how='left'
+)
 
 count_cols = [
     'appl_cnt',
@@ -148,124 +242,39 @@ result[count_cols] = (
     .astype(int)
 )
 
-
-# 5. Расчёт долей
-
-def safe_divide(numerator, denominator):
-    return numerator / np.where(
-        denominator == 0,
-        np.nan,
-        denominator
+result = (
+    result.sort_values(
+        ['bin_5', 'bin_10', 'bin_28']
     )
-
-
-result['appl_share'] = safe_divide(
-    result['appl_cnt'],
-    result['appl_cnt'].sum()
-)
-
-result['appr_share'] = safe_divide(
-    result['appr_cnt'],
-    result['appr_cnt'].sum()
-)
-
-result['target_90_rate'] = safe_divide(
-    result['target_90_cnt'],
-    result['contract_cnt']
-)
-
-result['target_30_rate'] = safe_divide(
-    result['target_30_cnt'],
-    result['contract_cnt']
+    .reset_index(drop=True)
 )
 
 
-# 6. Таблица границ бинов
+# 10. Отдельные таблицы границ
 
-bin_edges = pd.DataFrame({
-    'score_bin': labels,
-    'bin_from': bins[:-1],
-    'bin_to': bins[1:]
+edges_5 = pd.DataFrame({
+    'bin_5': range(1, 6),
+    'bin_from': bins_5[:-1],
+    'bin_to': bins_5[1:]
 })
 
-result = result.merge(
-    bin_edges,
-    on='score_bin',
-    how='left'
-)
+edges_10 = pd.DataFrame({
+    'bin_10': range(1, 11),
+    'bin_from': bins_10[:-1],
+    'bin_to': bins_10[1:]
+})
 
 
-# 7. Порядок столбцов
-
-result = result[[
-    'score_bin',
-    'bin_from',
-    'bin_to',
-    'appl_cnt',
-    'appl_share',
-    'appr_cnt',
-    'appr_share',
-    'contract_cnt',
-    'target_90_cnt',
-    'target_90_rate',
-    'target_30_cnt',
-    'target_30_rate'
-]]
-
-
-# 8. Общий итог
-
-total = {
-    'score_bin': 'total',
-    'bin_from': np.nan,
-    'bin_to': np.nan
-}
-
-for col in count_cols:
-    total[col] = result[col].sum()
-
-total['appl_share'] = safe_divide(
-    total['appl_cnt'],
-    total['appl_cnt']
-)
-
-total['appr_share'] = safe_divide(
-    total['appr_cnt'],
-    total['appr_cnt']
-)
-
-total['target_90_rate'] = safe_divide(
-    total['target_90_cnt'],
-    total['contract_cnt']
-)
-
-total['target_30_rate'] = safe_divide(
-    total['target_30_cnt'],
-    total['contract_cnt']
-)
-
-result = pd.concat(
-    [result, pd.DataFrame([total])],
-    ignore_index=True
-)
-
-
-# 9. Просмотр результата
+# 11. Просмотр результата
 
 display(result)
+display(bin_edges)
 
 
-# 10. Выгрузка в Excel
-
-percent_cols = [
-    'appl_share',
-    'appr_share',
-    'target_90_rate',
-    'target_30_rate'
-]
+# 12. Выгрузка в Excel
 
 with pd.ExcelWriter(
-    'model_analysis_fixed_bins.xlsx',
+    'model_analysis_hierarchy.xlsx',
     engine='openpyxl'
 ) as writer:
 
@@ -281,22 +290,21 @@ with pd.ExcelWriter(
         index=False
     )
 
-    ws = writer.sheets['data']
+    edges_5.to_excel(
+        writer,
+        sheet_name='edges_5',
+        index=False
+    )
 
-    for col in percent_cols:
-
-        col_idx = result.columns.get_loc(col) + 1
-
-        for row in range(2, ws.max_row + 1):
-
-            ws.cell(
-                row=row,
-                column=col_idx
-            ).number_format = '0.00%'
+    edges_10.to_excel(
+        writer,
+        sheet_name='edges_10',
+        index=False
+    )
 
     for sheet in writer.sheets.values():
 
-        sheet.freeze_panes = 'D2'
+        sheet.freeze_panes = 'A2'
         sheet.auto_filter.ref = sheet.dimensions
 
         for column in sheet.columns:
@@ -311,4 +319,4 @@ with pd.ExcelWriter(
                 column[0].column_letter
             ].width = min(max_length + 3, 25)
 
-print('Файл model_analysis_fixed_bins.xlsx сохранён')
+print('Файл model_analysis_hierarchy.xlsx сохранён')
