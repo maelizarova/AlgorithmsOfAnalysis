@@ -19,7 +19,7 @@ begin
             select c.contract_src_id,
                    v_month + ora_hash(c.contract_src_id, last_day(v_month) - v_month,
                        42 + extract(year from v_month) * 12 + extract(month from v_month)) as report_date
-            from cmdm2.contract c
+            from cmdm2.contract@db_space c
             where c.product_category_name = 'Кредитная карта'
               and c.contract_src_id is not null
               and c.open_date < v_month
@@ -173,7 +173,7 @@ left join
 select a.client_did,
        b.report_date,
        max(trunc(a.plane_date)) max_clip_dt
-from STAGE_UNC.CC_CLIP_LOAD a
+from STAGE_UNC.CC_CLIP_LOAD@cvm2.stby  a
 join ivi_proc_big_declip_exp_2 b on b.client_did = a.client_did
                             and b.report_date > trunc(a.plane_date)
 where STATUS in ('TREATMENT CREATED', 'CONTROL')
@@ -201,7 +201,7 @@ where client_did = 1231328357
 
 --------------------------------- убираем всех хэви-грейсеров за всё время
 delete from ivi_proc_big_declip_exp_4
-where client_did in (select distinct client_did from unica_biz_adm.ul_gracer)
+where client_did in (select distinct client_did from unica_biz_adm.ul_gracer@cvm2.stby)
 ;
 commit;
 
@@ -212,7 +212,8 @@ from ivi_proc_big_declip_exp_4
 
 ------------------------- убираем ТГ деклипа активных авг25
 delete from ivi_proc_big_declip_exp_4
-where contract_uid in (select distinct contract_uid from ivi_proc_declip_active_30_08_25 where control_group = 0)
+where contract_uid in (select distinct contract_uid from  
+dpupp.ivi_proc_declip_active_30_08_25@cvm2.stby where control_group = 0)
   and report_date >= date'2025-02-01'
 ;
 commit;
@@ -228,7 +229,7 @@ where to_char(v.contract_uid)|| to_char(v.report_date) in (
 
 select distinct to_char(b.contract_uid)|| to_char(b.report_date)
 from ivi_proc_big_declip_exp_4 b
-join STAGE_UNC.CC_deCLIP_LOAD d on d.contract_uid = b.contract_uid
+join STAGE_UNC.CC_deCLIP_LOAD@cvm2.stby d on d.contract_uid = b.contract_uid
                                and d.description <> 'Extrem' 
                                and b.report_date >= add_months(d.update_date,-7)
 )
@@ -274,7 +275,7 @@ from ivi_proc_big_declip_exp_4
 ------------------------ добавляем таргеты и обнуляем при закрытии карты
 create table ivi_declip_exp_close as
 select c.contract_src_id, min(c.fact_close_date) as fact_close_date
-from cmdm2.contract c
+from cmdm2.contract@db_space c
 where c.fact_close_date is not null
   and exists (
       select 1 from ivi_proc_big_declip_exp_4 b
@@ -355,24 +356,3 @@ order by 1
 ;
 
 
--- Доступ к экспериментальной таблице выдаётся отдельно при необходимости.
--- grant select on ivi_proc_big_declip_exp to public;
-
---=============== подтягиваем резервы и ставку для оптимайзера
-create table ivi_tmp_declip_res_exp as
-select /*+ driving_site(r) */
-       s.contract_src_id,
-       sum(r.agr_rsrv_est_rsrv_sum_amt) reservs_total,
-       sum(case when ct.c_name_acc = '(45515) Счет резерва' then r.agr_rsrv_est_rsrv_sum_amt else 0 end) reservs_od,
-       sum(case when ct.c_name_acc = 'Сводный счет резервирования обязательств по кр. линии (47425)' then r.agr_rsrv_est_rsrv_sum_amt else 0 end) reservs_lim
-    -- select *
-from dm_rrb.dm_rrb_au_agr_reserv@cdw.stby r
-join sb_analytics.EMA_PTB_DECLIP_0226@cdw.stby s on s.contract_src_id = r.agr_rsrv_agr_cred_src_id
-                                                and s.report_date = r.agr_rsrv_oper_dt
-left join ods.ods_rtl_hoz_op_acc@cdw.stby a on a.c_account_dog_1_2 = r.agr_rsrv_acc_src_id and a.dml_type_cd <> 'D'
-left join ods.ods_rtl_tip_acc@cdw.stby ct on a.c_name_account = ct.id and ct.dml_type_cd <> 'D'
-where 1=1
-      and r.agr_rsrv_oper_dt >= date'2026-01-01'
-      and r.agr_rsrv_oper_dt <  date'2026-04-01'
-group by s.contract_src_id
-;
