@@ -1,6 +1,378 @@
-Предлагаем уточнить область применения Порядка. Согласно п. 1.5 Порядок распространяется на все модели, включённые в Реестр моделей, при этом критерии включения моделей в Реестр не установлены. В результате под Порядок попадают модели, результаты которых не используются при принятии кредитных решений, в том числе маркетинговые модели (PTB, отток, аплифт). Применение к таким моделям полного цикла процедур Порядка представляется избыточным.
+-- Копия model_base.sql для горизонтов 1m, 3m и 6m.
+-- DATE '2026-11-09' — верхняя граница окна при данных по 18.12.2026 включительно.
+-- Для другой загрузки берём меньшую дату между (последний день долга + 1)
+-- и (последний день закрытий + 1 - 40). Меняем её в блоках дат и долга.
 
-Предлагаем следующую редакцию п. 1.5:
+-- Сохраняем даты из итоговой истории и добавляем новые со зрелым 1m.
+create table ivi_proc_big_declip_exp_1 as
+select distinct contract_src_id, report_date
+from ivi_proc_big_declip;
 
-«Порядок распространяется на модели: – результаты применения которых используются при принятии решения об одобрении или отказе в предоставлении кредитного продукта; – используемые в целях ВПОДК. Модели, не соответствующие указанным критериям, в Реестр моделей не включаются и настоящим Порядком не регулируются».
+declare
+    v_month date := date '2026-03-01';
+begin
+    while add_months(v_month, 1) <= date '2026-11-09'
+    loop
+        insert into ivi_proc_big_declip_exp_1 (contract_src_id, report_date)
+        select distinct d.contract_src_id, d.report_date
+        from (
+            select c.contract_src_id,
+                   v_month + ora_hash(c.contract_src_id, last_day(v_month) - v_month,
+                       42 + extract(year from v_month) * 12 + extract(month from v_month)) as report_date
+            from cmdm2.contract c
+            where c.product_category_name = 'Кредитная карта'
+              and c.contract_src_id is not null
+              and c.open_date < v_month
+              and (c.fact_close_date is null or c.fact_close_date > v_month)
+        ) d
+        where add_months(d.report_date, 1) <= date '2026-11-09'
+          and not exists (
+              select 1 from ivi_proc_big_declip_exp_1 b
+              where b.contract_src_id = d.contract_src_id
+                and b.report_date >= v_month
+                and b.report_date < add_months(v_month, 1)
+          );
+        v_month := add_months(v_month, 1);
+    end loop;
+    commit;
+end;
+/
 
+select trunc(report_date, 'MM') as report_month,
+       min(report_date) as first_report_date, max(report_date) as last_report_date,
+       count(*) as row_cnt
+from ivi_proc_big_declip_exp_1
+group by trunc(report_date, 'MM')
+order by report_month;
+
+-- все договоры, открытые ранее report_date, активные на эту дату, с утилизацией
+create table ivi_proc_big_declip_exp_2 as
+select /*+ driving_site(c) */
+       c.client_did,
+       c.contract_uid,
+       c.contract_src_id,
+       b.report_date,
+       c.open_dt
+from dm_mrk.dm_mrk_contract@cdw.stby c
+join ivi_proc_big_declip_exp_1 b on b.contract_src_id = c.contract_src_id
+                            and b.report_date between c.effective_from_dt and c.effective_to_dt
+where c.is_delete_flg = 0
+      and c.product_category_nm = 'Кредитная карта'
+      and c.open_dt < b.report_date
+      and c.status_nm = 'Работает'
+      and c.plan_close_dt is null
+      and c.fact_close_dt is null
+      and nvl(c.contract_amt,0) > 0
+      and nvl(c.current_principal_sum,0) > 0
+;
+
+select *
+from ivi_proc_big_declip_exp_2
+where client_did = 1231328357
+;
+
+select count(*), count(distinct contract_uid), count(distinct contract_src_id)
+from ivi_proc_big_declip_exp_2
+;
+
+select report_date, count(*)
+from ivi_proc_big_declip_exp_2
+group by report_date
+order by 1
+;
+
+---------- вычисляем средний долг отдельно для 1m, 3m и 6m
+-- Перед каждым запросом к витрине SELECT показывает фактические границы.
+-- В WHERE стоят покрывающие даты для исходного периода и примера загрузки.
+-- Их можно сузить до значений из SELECT. Верхняя граница не включается.
+
+
+-- 1m
+create table ivi_declip_exp_win_1m as
+select distinct contract_src_id, report_date,
+       report_date + 1 as debt_start,
+       add_months(report_date, 1) as debt_end
+from ivi_proc_big_declip_exp_2
+where add_months(report_date, 1) <= date '2026-11-09';
+
+select to_char(min(debt_start), 'YYYY-MM-DD HH24:MI:SS') as dt_from,
+       to_char(max(debt_end), 'YYYY-MM-DD HH24:MI:SS') as dt_to
+from ivi_declip_exp_win_1m;
+
+create table ivi_declip_exp_debt_1m as
+select /*+ driving_site(d) */
+       w.contract_src_id, w.report_date,
+       avg(nvl(d.prncpl_rub_amt, 0) + nvl(d.ovd_prncpl_rub_amt, 0)) as avg_due,
+       count(d.oper_dt) as debt_rows
+from ivi_declip_exp_win_1m w
+join dm_rrb.dm_rrb_debt@cdw.stby d on d.agr_cred_src_id = w.contract_src_id
+                                 and d.oper_dt >= w.debt_start
+                                 and d.oper_dt < w.debt_end
+where d.oper_dt >= date '2024-01-02'
+  and d.oper_dt < date '2026-11-09'
+group by w.contract_src_id, w.report_date;
+
+
+-- 3m
+create table ivi_declip_exp_win_3m as
+select distinct contract_src_id, report_date,
+       add_months(report_date, 2) as debt_start,
+       add_months(report_date, 3) as debt_end
+from ivi_proc_big_declip_exp_2
+where add_months(report_date, 3) <= date '2026-11-09';
+
+select to_char(min(debt_start), 'YYYY-MM-DD HH24:MI:SS') as dt_from,
+       to_char(max(debt_end), 'YYYY-MM-DD HH24:MI:SS') as dt_to
+from ivi_declip_exp_win_3m;
+
+create table ivi_declip_exp_debt_3m as
+select /*+ driving_site(d) */
+       w.contract_src_id, w.report_date,
+       avg(nvl(d.prncpl_rub_amt, 0) + nvl(d.ovd_prncpl_rub_amt, 0)) as avg_due,
+       count(d.oper_dt) as debt_rows
+from ivi_declip_exp_win_3m w
+join dm_rrb.dm_rrb_debt@cdw.stby d on d.agr_cred_src_id = w.contract_src_id
+                                 and d.oper_dt >= w.debt_start
+                                 and d.oper_dt < w.debt_end
+where d.oper_dt >= date '2024-03-01'
+  and d.oper_dt < date '2026-11-09'
+group by w.contract_src_id, w.report_date;
+
+
+-- 6m
+create table ivi_declip_exp_win_6m as
+select distinct contract_src_id, report_date,
+       add_months(report_date, 5) as debt_start,
+       add_months(report_date, 6) as debt_end
+from ivi_proc_big_declip_exp_2
+where add_months(report_date, 6) <= date '2026-11-09';
+
+select to_char(min(debt_start), 'YYYY-MM-DD HH24:MI:SS') as dt_from,
+       to_char(max(debt_end), 'YYYY-MM-DD HH24:MI:SS') as dt_to
+from ivi_declip_exp_win_6m;
+
+create table ivi_declip_exp_debt_6m as
+select /*+ driving_site(d) */
+       w.contract_src_id, w.report_date,
+       avg(nvl(d.prncpl_rub_amt, 0) + nvl(d.ovd_prncpl_rub_amt, 0)) as avg_due,
+       count(d.oper_dt) as debt_rows
+from ivi_declip_exp_win_6m w
+join dm_rrb.dm_rrb_debt@cdw.stby d on d.agr_cred_src_id = w.contract_src_id
+                                 and d.oper_dt >= w.debt_start
+                                 and d.oper_dt < w.debt_end
+where d.oper_dt >= date '2024-06-01'
+  and d.oper_dt < date '2026-11-09'
+group by w.contract_src_id, w.report_date;
+
+---------------- подтягиваем дату последнего клипа
+create table ivi_proc_big_declip_exp_4 as
+select r.*, x.max_clip_dt
+from ivi_proc_big_declip_exp_2 r
+left join 
+(
+select a.client_did,
+       b.report_date,
+       max(trunc(a.plane_date)) max_clip_dt
+from STAGE_UNC.CC_CLIP_LOAD a
+join ivi_proc_big_declip_exp_2 b on b.client_did = a.client_did
+                            and b.report_date > trunc(a.plane_date)
+where STATUS in ('TREATMENT CREATED', 'CONTROL')
+      and nvl(status_text,'A') not like ('%LIGHT%')
+      and description not like ('%EXT%')
+group by a.client_did,
+         b.report_date
+) x on x.client_did = r.client_did
+   and x.report_date = r.report_date
+;
+
+select count(*)
+from ivi_proc_big_declip_exp_2
+;
+
+select count(*)
+from ivi_proc_big_declip_exp_4
+;
+
+select *
+from ivi_proc_big_declip_exp_4
+where client_did = 1231328357
+;
+
+
+--------------------------------- убираем всех хэви-грейсеров за всё время
+delete from ivi_proc_big_declip_exp_4
+where client_did in (select distinct client_did from unica_biz_adm.ul_gracer)
+;
+commit;
+
+select count(*)
+from ivi_proc_big_declip_exp_4
+;
+
+
+------------------------- убираем ТГ деклипа активных авг25
+delete from ivi_proc_big_declip_exp_4
+where contract_uid in (select distinct contract_uid from ivi_proc_declip_active_30_08_25 where control_group = 0)
+  and report_date >= date'2025-02-01'
+;
+commit;
+
+select count(*)
+from ivi_proc_big_declip_exp_4
+;
+
+
+------------------------- убираем деклипы оставшиеся за последние 6 месяцев
+delete from ivi_proc_big_declip_exp_4 v
+where to_char(v.contract_uid)|| to_char(v.report_date) in (
+
+select distinct to_char(b.contract_uid)|| to_char(b.report_date)
+from ivi_proc_big_declip_exp_4 b
+join STAGE_UNC.CC_deCLIP_LOAD d on d.contract_uid = b.contract_uid
+                               and d.description <> 'Extrem' 
+                               and b.report_date >= add_months(d.update_date,-7)
+)
+;
+commit;
+
+select count(*)
+from ivi_proc_big_declip_exp_4
+;
+
+
+
+------------------------ убираем просрочку на момент деклипа
+create table ivi_tmp_defolt_exp as
+select /*+ driving_site(c) */
+       c.client_did,
+       c.contract_uid,
+       c.contract_src_id,
+       b.report_date
+from dm_mrk.dm_mrk_contract@cdw.stby c
+join ivi_proc_big_declip_exp_4 b on b.contract_src_id = c.contract_src_id
+                            and b.report_date between c.effective_from_dt and c.effective_to_dt
+where c.is_delete_flg = 0
+      and overdue_principal_dt is not null
+      and c.effective_from_dt - overdue_principal_dt > 5
+      and nvl(overdue_principal_amt,0) > 500
+;
+
+delete from ivi_proc_big_declip_exp_4 v
+where to_char(v.contract_uid)|| to_char(v.report_date) in (
+
+select distinct to_char(b.contract_uid)|| to_char(b.report_date)
+from ivi_tmp_defolt_exp b
+)
+;
+commit;
+
+select count(*)
+from ivi_proc_big_declip_exp_4
+;
+
+
+------------------------ добавляем таргеты и обнуляем при закрытии карты
+create table ivi_declip_exp_close as
+select c.contract_src_id, min(c.fact_close_date) as fact_close_date
+from cmdm2.contract c
+where c.fact_close_date is not null
+  and exists (
+      select 1 from ivi_proc_big_declip_exp_4 b
+      where b.contract_src_id = c.contract_src_id
+  )
+group by c.contract_src_id;
+
+
+create table ivi_declip_exp_target_1m as
+select w.contract_src_id, w.report_date,
+       case when c.fact_close_date < w.debt_end + 40 then 0
+            else t.avg_due end as target_1m,
+       nvl(t.debt_rows, 0) as debt_rows
+from ivi_declip_exp_win_1m w
+left join ivi_declip_exp_debt_1m t on t.contract_src_id = w.contract_src_id and t.report_date = w.report_date
+left join ivi_declip_exp_close c on c.contract_src_id = w.contract_src_id;
+
+
+create table ivi_declip_exp_target_3m as
+select w.contract_src_id, w.report_date,
+       case when c.fact_close_date < w.debt_end + 40 then 0
+            else t.avg_due end as target_3m,
+       nvl(t.debt_rows, 0) as debt_rows
+from ivi_declip_exp_win_3m w
+left join ivi_declip_exp_debt_3m t on t.contract_src_id = w.contract_src_id and t.report_date = w.report_date
+left join ivi_declip_exp_close c on c.contract_src_id = w.contract_src_id;
+
+
+create table ivi_declip_exp_target_6m as
+select w.contract_src_id, w.report_date,
+       case when c.fact_close_date < w.debt_end + 40 then 0
+            else nvl(t.avg_due, 0) end as target_6m,
+       nvl(t.debt_rows, 0) as debt_rows
+from ivi_declip_exp_win_6m w
+left join ivi_declip_exp_debt_6m t on t.contract_src_id = w.contract_src_id and t.report_date = w.report_date
+left join ivi_declip_exp_close c on c.contract_src_id = w.contract_src_id;
+
+
+-- Поле target тоже содержит 6m.
+create table ivi_proc_big_declip_exp as
+select b.client_did, b.contract_uid, b.contract_src_id, b.report_date, b.open_dt,
+       b.max_clip_dt,
+       t1.target_1m,
+       t3.target_3m,
+       t6.target_6m,
+       t1.debt_rows as debt_rows_1m,
+       t3.debt_rows as debt_rows_3m,
+       t6.debt_rows as debt_rows_6m,
+       t6.target_6m as target
+from ivi_proc_big_declip_exp_4 b
+left join ivi_declip_exp_target_1m t1 on t1.contract_src_id = b.contract_src_id and t1.report_date = b.report_date
+left join ivi_declip_exp_target_3m t3 on t3.contract_src_id = b.contract_src_id and t3.report_date = b.report_date
+left join ivi_declip_exp_target_6m t6 on t6.contract_src_id = b.contract_src_id and t6.report_date = b.report_date;
+
+select count(*)
+from ivi_proc_big_declip_exp
+;
+
+select *
+from ivi_proc_big_declip_exp
+where client_did = 1231328357
+;
+
+select trunc(report_date,'mm') as report_month,
+       count(*) as row_cnt, count(distinct contract_uid) as contract_cnt,
+       count(target_1m) as rows_1m, max(case when target_1m is not null then report_date end) as last_date_1m,
+       count(target_3m) as rows_3m, max(case when target_3m is not null then report_date end) as last_date_3m,
+       count(target_6m) as rows_6m, max(case when target_6m is not null then report_date end) as last_date_6m
+from ivi_proc_big_declip_exp
+group by trunc(report_date,'mm')
+order by report_month
+;
+
+select report_date, count(*)
+from ivi_proc_big_declip_exp
+group by report_date
+order by 1
+;
+
+
+-- Доступ к экспериментальной таблице выдаётся отдельно при необходимости.
+-- grant select on ivi_proc_big_declip_exp to public;
+
+--=============== подтягиваем резервы и ставку для оптимайзера
+create table ivi_tmp_declip_res_exp as
+select /*+ driving_site(r) */
+       s.contract_src_id,
+       sum(r.agr_rsrv_est_rsrv_sum_amt) reservs_total,
+       sum(case when ct.c_name_acc = '(45515) Счет резерва' then r.agr_rsrv_est_rsrv_sum_amt else 0 end) reservs_od,
+       sum(case when ct.c_name_acc = 'Сводный счет резервирования обязательств по кр. линии (47425)' then r.agr_rsrv_est_rsrv_sum_amt else 0 end) reservs_lim
+    -- select *
+from dm_rrb.dm_rrb_au_agr_reserv@cdw.stby r
+join sb_analytics.EMA_PTB_DECLIP_0226@cdw.stby s on s.contract_src_id = r.agr_rsrv_agr_cred_src_id
+                                                and s.report_date = r.agr_rsrv_oper_dt
+left join ods.ods_rtl_hoz_op_acc@cdw.stby a on a.c_account_dog_1_2 = r.agr_rsrv_acc_src_id and a.dml_type_cd <> 'D'
+left join ods.ods_rtl_tip_acc@cdw.stby ct on a.c_name_account = ct.id and ct.dml_type_cd <> 'D'
+where 1=1
+      and r.agr_rsrv_oper_dt >= date'2026-01-01'
+      and r.agr_rsrv_oper_dt <  date'2026-04-01'
+group by s.contract_src_id
+;
